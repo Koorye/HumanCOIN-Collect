@@ -1104,9 +1104,10 @@ def _smart_cut(src_mp4: Path, out_mp4: Path, i0: int, n: int, fps: int) -> None:
             "-ss", f"{k / fps:.6f}", "-i", str(src_mp4),
             "-frames:v", str(i1 - k + 1),
             "-map", "0:v:0", "-c", "copy", "-f", "mpegts", str(rest)])
-        # concat demuxer 相对清单文件解析条目路径 → 必须写绝对路径
+        # concat demuxer 相对清单目录解析路径;两段 TS 同目录,只写文件名。
+        # 单引号需先结束引用、在引用外用反斜杠转义、再恢复引用;空格留在引用内。
         lst.write_text(
-            "".join(f"file '{p.resolve().as_posix()}'\n"
+            "".join("file '" + p.name.replace("'", "'\\''") + "'\n"
                     for p in (head, rest) if p.exists()),
             encoding="utf-8")
         _run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(lst),

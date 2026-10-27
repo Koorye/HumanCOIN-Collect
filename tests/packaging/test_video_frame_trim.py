@@ -115,7 +115,24 @@ class FrameExactCutTests(unittest.TestCase):
         """名义 CFR 的 H.264(新录制端语义)必须走整 GOP 流拷贝,不二次编码。"""
         out = self.dir / 'copied.mp4'
         pack._smart_cut(self.cfr, out, 17, 43, 30)
+        self.assert_clip(out, 17, 43)
+        self.assert_gop_stream_copy(self.cfr, out)
 
+    def test_smart_cut_with_apostrophes_and_spaces(self):
+        directory = self.dir / "smart cut's files"
+        directory.mkdir()
+        src = directory / "source video's input.mp4"
+        src.write_bytes(self.cfr.read_bytes())
+        out = directory / "cut video's output.mp4"
+        # Call directly: the public wrapper's re-encoding fallback must not hide
+        # concat path parsing failures. Use the CPU-encoded H.264 fixture.
+        pack._smart_cut(src, out, 17, 43, 30)
+        self.assert_clip(out, 17, 43)
+        self.assert_gop_stream_copy(src, out)
+        for suffix in ('.head.ts', '.rest.ts', '.concat.txt'):
+            self.assertFalse(out.with_suffix(suffix).exists())
+
+    def assert_gop_stream_copy(self, src_path, out):
         def nals_of(path):
             """容器包 → NAL 字节列表(屏蔽 length 前缀/起始码差异)。"""
             result = []
@@ -135,7 +152,7 @@ class FrameExactCutTests(unittest.TestCase):
                     result.append(units)
             return result
 
-        src, dst = nals_of(self.cfr), nals_of(out)
+        src, dst = nals_of(src_path), nals_of(out)
         self.assertEqual(len(dst), 43)
         head = 30 - 17                      # i0 到下一个关键帧的边角重编码段
         self.assertGreater(head, 0)

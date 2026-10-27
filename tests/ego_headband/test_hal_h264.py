@@ -26,7 +26,7 @@ def packets(count=12):
                      'x264-params': 'keyint=4:scenecut=0:bframes=0:repeat-headers=1'}
     result = []
     for i in range(count):
-        frame = av.VideoFrame.from_ndarray(np.full((48, 64, 3), i * 15, dtype=np.uint8), format='rgb24')
+        frame = av.VideoFrame.from_ndarray(np.full((48, 64, 3), i * 15 % 256, dtype=np.uint8), format='rgb24')
         frame.pts = i
         result.extend(codec.encode(frame))
     result.extend(codec.encode(None))
@@ -98,6 +98,72 @@ class TestHalH264(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             r._queue_h264(0, b'p', 1.0, True, False)
         self.assertEqual(q.get_nowait(), 'original')
+
+    def test_stalled_preview_cannot_stop_mux(self):
+        """预览线程卡死时,mux 队列必须照常排干。
+
+        2026-10-26 有 14 次录制坏在这条路径上:预览和 H.264 直通落盘挤在同一个
+        线程里,GPU 预览落后 → mux 队列(64)填满 → RuntimeError → _end_stream
+        → 四路视频 + IMU + 麦克风整条头环录制一起终止。
+        """
+        import time
+        data = packets(90)                      # > _DECODE_QUEUE_MAX:旧代码必炸
+        release = threading.Event()
+        stalled = threading.Event()
+        real = H264Decoder.decode_frame
+
+        def stall(self, payload, keyframe):
+            stalled.set()
+            release.wait(10)                    # 预览线程钉死在这里
+            return real(self, payload, keyframe)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            r = NetEgoHeadbandRecorder(EgoHeadbandRecorderConfig(
+                session_dir=tmp, encoder='cpu', preview_ports={'left': 1}))
+            topic = r.config.camera_topics[0]
+            r._on_stream_start({'source': 'hal', 'topics': {topic: 'h264/annexb'}})
+            with patch.object(H264Decoder, 'decode_frame', stall):
+                for i, (payload, key) in enumerate(data):
+                    r._on_h264_data(metadata(topic, i, key), payload, record=True)
+                    # 真流是 30fps 到达的;测试循环比它快几千倍,不把 mux 队列
+                    # 撑满不是被测行为,是测试自己在造拥堵
+                    while r._decode_queues[0].qsize() > 32:
+                        time.sleep(0.005)
+                self.assertTrue(stalled.wait(5), 'preview thread never decoded')
+                deadline = time.monotonic() + 5
+                while r._written.get('left', 0) < len(data) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(r._ended, r._ended_reason)
+                self.assertEqual(r._written.get('left'), len(data))
+                self.assertGreater(r._preview_dropped.get(0, 0), 0,
+                                   '卡住的预览应当丢帧,而不是拖住录制')
+                release.set()
+                r._stop_camera_decoders()
+                r._save()
+            from loguru import logger
+            if r._log_sink_id is not None:
+                logger.remove(r._log_sink_id); r._log_sink_id = None
+
+    def test_preview_backpressure_resyncs_to_next_idr(self):
+        """积压后只从 IDR 恢复 —— 参考链已断,硬解 P 帧只会出花屏。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = NetEgoHeadbandRecorder(EgoHeadbandRecorderConfig(
+                session_dir=tmp, encoder='cpu', preview_ports={'left': 1}))
+            q = queue.Queue(maxsize=2)          # 不挂工作线程:只验 handoff 策略
+            q.put('a'); q.put('b')
+            r._preview_queues[0] = q
+            r._offer_preview(0, 'left', b'p', 1_000_000_000, False)
+            self.assertIn(0, r._preview_resync)
+            self.assertEqual(r._preview_dropped[0], 1)
+            r._offer_preview(0, 'left', b'p2', 1_000_033_333, False)
+            self.assertEqual(list(q.queue), [], '重同步期间 P 帧不该再排队')
+            r._offer_preview(0, 'left', b'idr', 1_000_066_666, True)
+            self.assertNotIn(0, r._preview_resync)
+            self.assertEqual(list(q.queue), [(b'idr', 1_000_066_666, True)],
+                             '挤掉的 IDR 本身就是重开点')
+            from loguru import logger
+            if r._log_sink_id is not None:
+                logger.remove(r._log_sink_id); r._log_sink_id = None
 
     def test_cuda_no_software_fallback(self):
         with patch('av.codec.hwaccel.HWAccel', side_effect=RuntimeError('GPU unavailable')):

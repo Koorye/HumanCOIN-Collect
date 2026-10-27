@@ -73,6 +73,9 @@ _DRAIN_MAX = 64              # bounded burst drain per poll
 # 两级缓冲都按"至少吸掉亚秒级突发"取值,突发过后照常追平。
 _SOCK_RCVBUF = 8 * 1024 * 1024    # 8MB ≈ 本设备满速流(4 cam + 2 imu)~0.6s
 _DECODE_QUEUE_MAX = 64            # 每路相机积压上限,64 帧 ≈ 30fps 下 ~2s
+# 预览队列只兜瞬时抖动:满就丢预览帧等下一个 IDR,绝不反压到录制线程。
+_PREVIEW_QUEUE_MAX = 8
+_PREVIEW_JOIN_TIMEOUT = 5.0
 # Per-camera compressed pre-roll limits. Never evict a reference packet: a
 # stream exceeding these limits must fail explicitly rather than save a broken GOP.
 _H264_GOP_MAX_BYTES = 64 * 1024 * 1024
@@ -151,6 +154,13 @@ class NetEgoHeadbandRecorder(BaseEgoHeadbandRecorder):
         self._h264_cameras = set()
         self._h264_decoders = {}
         self._h264_ready = set()
+        # 预览是辅助功能:独立线程 + 独立有界队列,积压只丢预览帧。它永远
+        # 不能拖慢排空 _decode_queues 的那个 mux worker。
+        self._preview_queues = {}
+        self._preview_threads = {}
+        self._preview_stop = threading.Event()
+        self._preview_resync = set()
+        self._preview_dropped = {}
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
@@ -175,6 +185,11 @@ class NetEgoHeadbandRecorder(BaseEgoHeadbandRecorder):
         self.__dict__.setdefault("_h264_cameras", set())
         self.__dict__.setdefault("_h264_decoders", {})
         self.__dict__.setdefault("_h264_ready", set())
+        self.__dict__.setdefault("_preview_queues", {})
+        self.__dict__.setdefault("_preview_threads", {})
+        self.__dict__.setdefault("_preview_stop", threading.Event())
+        self.__dict__.setdefault("_preview_resync", set())
+        self.__dict__.setdefault("_preview_dropped", {})
 
     # ---- lifecycle ------------------------------------------------------
 
@@ -262,6 +277,10 @@ class NetEgoHeadbandRecorder(BaseEgoHeadbandRecorder):
             extra += f" empty_payload={dict(sorted(self._cam_empty.items()))}"
         if self._cam_decode_dropped:
             extra += f" decode_queue_dropped={self._cam_decode_dropped}"
+        for i, n in sorted(self._preview_dropped.items()):
+            key = self._cam_stem(i)
+            self._static[f"{key}_preview_dropped"] = np.asarray(n)
+            extra += f" {key}_preview_dropped={n}"
         if self._gaps:
             extra += f" stream_gaps={dict(sorted(self._gaps.items()))}"
         self._log(f"[ego_headband:net] stopped (cam_frames={cams} imu={imus}"
@@ -655,19 +674,11 @@ class NetEgoHeadbandRecorder(BaseEgoHeadbandRecorder):
             raise RuntimeError("H.264 packet queue overflow; stopping without replacing frames") from exc
 
     def _decode_h264_loop(self, i, q):
-        # Each camera serializes compressed packets straight into MP4.
-        # GPU decoding is only for configured preview outputs.
+        # Each camera serializes compressed packets straight into MP4. This
+        # loop must never touch the GPU: preview decoding runs on its own
+        # thread (_preview_h264_loop) with its own droppable queue, because a
+        # stalled preview backing up here aborts the whole headband recording.
         key = self._cam_stem(i)
-        decoder = None
-        preview = self._preview_ports().get(key, 0) > 0
-        if preview:
-            try:
-                decoder = H264Decoder()
-                self._h264_decoders[i] = decoder
-                self._log(f"[{self.name}] {key} preview: CUDA hardware decode (no CPU fallback)")
-            except Exception as exc:
-                self._static[f"{key}_preview_error"] = np.asarray(str(exc))
-                self._log(f"[{self.name}] {key} preview disabled: {exc}", level="WARNING")
         # Only this worker owns its GOP and writer. A FIFO commit marker is
         # inserted AFTER the common timestamp buffers have been cleared; queued
         # precommit packets cannot race that clear or be written twice.
@@ -724,6 +735,12 @@ class NetEgoHeadbandRecorder(BaseEgoHeadbandRecorder):
                     self._h264_ready.add(i)
                 self._cam_count[i] = self._cam_count.get(i, 0) + 1
                 packet = (payload, stamp_ns, keyframe)
+                try:
+                    self._offer_preview(i, key, payload, stamp_ns, keyframe)
+                except Exception as exc:      # 起线程失败等:丢预览,不丢录制
+                    self._static[f"{key}_preview_error"] = np.asarray(str(exc))
+                    self._log(f"[{self.name}] {key} preview disabled: {exc}",
+                              level="WARNING")
                 if recording or record:
                     # Standalone recording has no commit marker. Keep this
                     # fallback for direct callers, flushing dependencies once.
@@ -749,15 +766,92 @@ class NetEgoHeadbandRecorder(BaseEgoHeadbandRecorder):
             except Exception as exc:
                 self._end_stream(f"H.264 cam{i} mux failed: {exc}")
                 return
-            if decoder is not None:
+
+    def _offer_preview(self, i: int, key: str, payload: bytes,
+                       stamp_ns: int, keyframe) -> None:
+        """mux 线程里的全部预览开销:一次非阻塞 handoff,永不抛、永不阻塞。
+
+        预览落后就丢帧等下一个 IDR —— H.264 不能从 P 帧接着解,所以积压时
+        清空该路队列并置重开标记(check_cameras._dispatch_h264 同一套)。
+        """
+        if self._preview_ports().get(key, 0) <= 0:
+            return
+        if i in self._preview_resync and not keyframe:
+            return
+        q = self._preview_queues.get(i)
+        if q is None:
+            q = queue.Queue(maxsize=_PREVIEW_QUEUE_MAX)
+            self._preview_queues[i] = q
+            worker = threading.Thread(target=self._preview_h264_loop, args=(i, q),
+                                      name=f"headband-cam{i}-preview", daemon=True)
+            self._preview_threads[i] = worker
+            worker.start()
+        if keyframe:
+            self._preview_resync.discard(i)
+        try:
+            q.put_nowait((payload, stamp_ns, bool(keyframe)))
+        except queue.Full:
+            while True:
                 try:
-                    rgb = decoder.decode(payload, keyframe)
-                    self.preview_rgb(key, stamp_ns / 1e9, rgb)
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            self._preview_resync.add(i)
+            self._preview_dropped[i] = self._preview_dropped.get(i, 0) + 1
+            if keyframe:
+                # 被挤掉的这帧本身就是重开点:清空积压后单独留下它
+                self._preview_resync.discard(i)
+                q.put_nowait((payload, stamp_ns, True))
+
+    def _preview_h264_loop(self, i: int, q) -> None:
+        key = self._cam_stem(i)
+        interval = 1.0 / max(float(getattr(self.config, "preview_hz", 30.0) or 30.0), 0.1)
+        decoder = None
+        last_emit = 0.0
+        while True:
+            try:
+                item = q.get(timeout=0.1)
+            except queue.Empty:
+                if self._preview_stop.is_set():
+                    return          # 先排干队列,停机前已 offer 的帧必须发出去
+                continue
+            payload, stamp_ns, keyframe = item
+            if i in self._preview_resync:
+                if not keyframe:
+                    continue
+                decoder = None      # 从 IDR 重建,参考链才完整
+            if decoder is None:
+                try:
+                    decoder = H264Decoder()
+                    self._h264_decoders[i] = decoder
+                    self._log(f"[{self.name}] {key} preview: CUDA hardware decode "
+                              f"on its own thread (no CPU fallback)")
                 except Exception as exc:
-                    # Preview must never corrupt or stop the compressed recording.
-                    decoder = None
                     self._static[f"{key}_preview_error"] = np.asarray(str(exc))
-                    self._log(f"[{self.name}] {key} GPU preview disabled: {exc}", level="WARNING")
+                    self._log(f"[{self.name}] {key} preview disabled: {exc}",
+                              level="WARNING")
+                    return
+            try:
+                frame = decoder.decode_frame(payload, keyframe)
+            except Exception as exc:
+                decoder = None
+                self._preview_resync.add(i)
+                self._static[f"{key}_preview_error"] = np.asarray(str(exc))
+                self._log(f"[{self.name}] {key} preview resyncing: {exc}",
+                          level="WARNING")
+                continue
+            self._preview_resync.discard(i)
+            # 逐帧解码保证参考链;昂贵的 GPU→CPU 拷贝按预览帧率限流
+            now = time.monotonic()
+            if now - last_emit < interval:
+                continue
+            try:
+                rgb = frame.to_ndarray(format="rgb24")
+            except Exception as exc:
+                self._static[f"{key}_preview_error"] = np.asarray(str(exc))
+                continue
+            self.preview_rgb(key, stamp_ns / 1e9, rgb, throttled=True)
+            last_emit = now
 
     def _discard_preface(self):
         # _maybe_commit runs on the socket producer thread, after keep-alive
@@ -838,6 +932,19 @@ class NetEgoHeadbandRecorder(BaseEgoHeadbandRecorder):
             worker.join()
         self._decode_threads.clear()
         self._decode_queues.clear()
+        # 预览线程排在 mux 线程之后收:它们只往 _static 写诊断、往 UDP 发包,
+        # 但 join 有界 —— 预览不受信任,不能让它把收尾挂死。
+        self._preview_stop.set()
+        for i, worker in list(self._preview_threads.items()):
+            worker.join(timeout=_PREVIEW_JOIN_TIMEOUT)
+            if worker.is_alive():
+                key = self._cam_stem(i)
+                self._static[f"{key}_preview_error"] = np.asarray(
+                    f"preview thread still running after {_PREVIEW_JOIN_TIMEOUT}s")
+                self._log(f"[{self.name}] {key} preview thread did not exit in "
+                          f"{_PREVIEW_JOIN_TIMEOUT}s", level="WARNING")
+        self._preview_threads.clear()
+        self._preview_queues.clear()
 
     def _on_camera(self, i: int, payload: bytes, t: float) -> None:
         if not payload:

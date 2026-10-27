@@ -270,10 +270,11 @@ class BaseCameraRecorder(BaseRecorder):
         """原始帧入口:降采样 + JPEG 编码后推送(限流后才编码)。"""
         self._preview_encode(key, now, frame_bgr, rgb=False)
 
-    def preview_rgb(self, key: str, now: float, frame_rgb) -> None:
+    def preview_rgb(self, key: str, now: float, frame_rgb, *,
+                    throttled: bool = False) -> None:
         """RGB 帧入口(头环 H.264 解码输出是 rgb24):同 :meth:`preview_raw`,
         只是编码前补一次 RGB→BGR —— 控制台按 BGR 解 JPEG,不转红蓝互换。"""
-        self._preview_encode(key, now, frame_rgb, rgb=True)
+        self._preview_encode(key, now, frame_rgb, rgb=True, throttled=throttled)
 
     def _preview_encode(self, key: str, now: float, frame, *,
                         rgb: bool, throttled: bool = False) -> None:
