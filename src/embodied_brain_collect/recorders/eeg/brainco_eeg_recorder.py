@@ -46,16 +46,17 @@ from .eeg_recorder_config import BraincoEegRecorderConfig
 
 BRAINCO_N_CHANNELS = 32
 BRAINCO_CHANNEL_NAMES = [
-    "FP1", "FP2", "F3", "F4", "F7", "F8", "Fz",
-    "C3", "C4", "Cz",
-    "P3", "P4", "P7", "P8", "Pz",
-    "O1", "O2",
-    "T7", "T8",
-    "FC1", "FC2", "FC5", "FC6",
-    "CP1", "CP2", "CP5", "CP6",
-    "FT9", "FT10",
-    "TP9", "TP10",
+    "P8", "P7", "T8", "T7", "F8", "F7",
+    "O2", "O1",
+    "P4", "P3",
+    "C4", "C3",
+    "F4", "F3", "Fp2", "Fp1",
+    "TP10", "TP9",
+    "FT10", "FT9",
+    "CP6", "CP5", "FC6", "FC5",
+    "CP2", "CP1", "FC2", "FC1",
     "IO",
+    "Pz", "Cz", "Fz",
 ]
 # 固件常在 32 路 EEG 后再附一路触发/状态,按 32 或 33 都能 reshape。
 BRAINCO_N_CH_CANDIDATES = (BRAINCO_N_CHANNELS + 1, BRAINCO_N_CHANNELS)
