@@ -58,9 +58,23 @@ BRAINCO_CHANNEL_NAMES = [
     "IO",
     "Pz", "Cz", "Fz",
 ]
-# 固件常在 32 路 EEG 后再附一路触发/状态,按 32 或 33 都能 reshape。
+# 实测 33 列时第 0 列是 SEQ/触发状态（非脑电），其后才是上面 32 路。
 BRAINCO_N_CH_CANDIDATES = (BRAINCO_N_CHANNELS + 1, BRAINCO_N_CHANNELS)
 BRAINCO_TRIGGER_NAME = "TRIG"
+
+
+def brainco_channel_labels(n_ch: int) -> list[str]:
+    """按列数生成通道名：32 → Layout B；33 → [TRIG] + Layout B。"""
+    n_ch = int(n_ch)
+    if n_ch == BRAINCO_N_CHANNELS:
+        return list(BRAINCO_CHANNEL_NAMES)
+    if n_ch == BRAINCO_N_CHANNELS + 1:
+        return [BRAINCO_TRIGGER_NAME] + list(BRAINCO_CHANNEL_NAMES)
+    labels = list(BRAINCO_CHANNEL_NAMES)
+    if n_ch > len(labels):
+        labels += [f"Ch{i + 1}" for i in range(len(labels), n_ch)]
+        return labels
+    return labels[:n_ch]
 
 # get_eeg_buffer(take, clean): take 是样本个数。Python True → 1,再配
 # clean=True 会丢掉同批其余点,实测只剩 ~30 Hz。一次尽量抽空缓冲。
@@ -1001,16 +1015,13 @@ class BrainCoEegRecorder(BaseEegRecorder):
             # 通道数与预设不符:以首包为准,避免硬崩
             if self._total_samples == 0:
                 self._n_ch = int(block.shape[1])
-                labels = list(BRAINCO_CHANNEL_NAMES)
-                if self._n_ch == BRAINCO_N_CHANNELS + 1:
-                    labels.append(BRAINCO_TRIGGER_NAME)
-                elif self._n_ch > len(labels):
-                    labels += [f"Ch{i + 1}" for i in range(len(labels), self._n_ch)]
-                else:
-                    labels = labels[:self._n_ch]
-                self._channel_labels = labels
-                self._log(f"[eeg:brainco] 通道数改为 {self._n_ch}",
-                          level="WARNING")
+                self._channel_labels = brainco_channel_labels(self._n_ch)
+                self._log(
+                    f"[eeg:brainco] 通道数改为 {self._n_ch} "
+                    f"(labels[0]={self._channel_labels[0]!r}, "
+                    f"labels[-1]={self._channel_labels[-1]!r})",
+                    level="WARNING",
+                )
             elif block.shape[1] > self._n_ch:
                 block = block[:, :self._n_ch]
             else:
@@ -1200,17 +1211,27 @@ class BrainCoEegRecorder(BaseEegRecorder):
                     out[f"eeg_fit_{key}"] = np.asarray(self._fit[key])
         if self._impedance_kohm is not None:
             # 通道顺序/命名与 eeg_channel_names 一致;33 路固件在门禁后才
-            # 确定通道数时,给末位 TRIG 槽位补零并标为不检查(同 Curry)
+            # 确定通道数时,给首位 TRIG 槽位补零并标为不检查
             n = len(self._channel_labels)
             kohm = np.asarray(self._impedance_kohm,
                               dtype=np.float32).ravel()
             checked = np.asarray(self._impedance_checked,
                                  dtype=bool).ravel()
             if kohm.size < n:
-                kohm = np.concatenate(
-                    [kohm, np.zeros(n - kohm.size, dtype=np.float32)])
-                checked = np.concatenate(
-                    [checked, np.zeros(n - checked.size, dtype=bool)])
+                pad_n = n - kohm.size
+                # TRIG 在最前时前置补零;否则(异常列数)仍后置
+                if (self._channel_labels
+                        and self._channel_labels[0].strip().upper()
+                        == BRAINCO_TRIGGER_NAME):
+                    kohm = np.concatenate(
+                        [np.zeros(pad_n, dtype=np.float32), kohm])
+                    checked = np.concatenate(
+                        [np.zeros(pad_n, dtype=bool), checked])
+                else:
+                    kohm = np.concatenate(
+                        [kohm, np.zeros(pad_n, dtype=np.float32)])
+                    checked = np.concatenate(
+                        [checked, np.zeros(pad_n, dtype=bool)])
             # checked=False 的是边缘豁免通道(与 Trigger 状态字槽位)
             out["eeg_impedance_kohm"] = kohm[:n]   # kΩ,与阈值同单位
             out["eeg_impedance_checked"] = checked[:n]
