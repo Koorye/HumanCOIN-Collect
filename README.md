@@ -1,9 +1,67 @@
-# embodied-brain-collect
+# HumanCOIN-Collect
 
-**多模态具身数据采集框架** —— 眼动、RGB 相机、EEG、EMG、数据手套、位置跟踪、
-ego 头环,一台电脑同时采集;录完一键打包成多频率 LeRobot 数据集。
+**HumanCOIN 数据集的采集程序** —— 在一台采集机上并行接入 ego 头环、多路 RGB/深度相机、眼动、EEG、EMG、MANUS 数据手套与 VIVE Tracker，统一时钟录制、自动 QC，并打包为 HumanCOIN 的多频率 LeRobot 数据集。
 
-![version](https://img.shields.io/badge/version-1.5.0-blue) ![python](https://img.shields.io/badge/python-3.10%2B-green)
+![version](https://img.shields.io/badge/version-1.5.3-blue) ![python](https://img.shields.io/badge/python-3.10%2B-green)
+
+[主仓库](https://github.com/FlagOpen/HumanCOIN) ·
+[项目主页](https://flagopen.github.io/HumanCOIN/) ·
+[技术报告](https://arxiv.org/abs/2611.26434) ·
+[文档](https://flagopen.github.io/HumanCOIN-Doc/zh/) ·
+[数据门户](https://flagopen.github.io/HumanCOIN-DataManager/)
+
+---
+
+## HumanCOIN 是什么
+
+HumanCOIN 是一个 **12,500 小时的第一视角操作数据集**：在统一任务本体与统一时间轴上，按三种测量深度记录动作背后的意图信号——**注视、表面肌电与脑电**。
+
+大多数第一视角数据集只保留观测–动作对，策略学到的是 `π(a | o)`，操作者的意图被折进权重；HumanCOIN 记录这条通路的中段。每条 episode 都带有可穿戴的意图代理：
+
+- **注视**——手出发之前，注意力落在哪里；
+- **表面肌电**——接触之前，前臂如何为握力加载；
+- **头皮脑电**——运动命令下达之前，皮层准备了什么。
+
+这些是测量和估计，不是意图真值。受控 L3 子集直接测量注视、位姿和手指运动学，为浅层估计提供可对照的参考。
+
+| 维度 | 数值 |
+|------|------|
+| 规模 | 12,500 小时 · 30 fps 下约 13.5 亿个主帧 · 6 个采集点 |
+| 场景 | 5 个功能区共 38 类 + 1 个残差类 |
+| 任务 | 99 个任务动词 + 46 个动作动词 |
+| 物体 | 635 个标注类别；839 个实测实例 |
+| 信号 | 多视角 RGB、度量深度与点云、6-DoF 位姿、手部运动学、注视、sEMG、EEG、IMU、麦克风 |
+| 格式 | LeRobot 风格：每个数据流一个 Parquet，外加主索引、MP4 视频与 WAV 音频 |
+| 许可 | 数据 CC BY-NC 4.0；代码 Apache-2.0（见主仓库） |
+
+### 三个层级
+
+| 层级 | 小时数 | 新增信号 | 视角 | 环境 |
+|------|--------|----------|------|------|
+| **L1 · 注意** | 10,000 | 从头环视频估计注视 | 2–6 路头部相机、深度、位姿 | 开放，不设脚本 |
+| **L2 · 用力** | 2,000 | 双侧 sEMG，每臂 8 通道 @ 2 kHz | 4 目头环、2 路腕部视角 | 开放，任务单 |
+| **L3 · 认知** | 500 | EEG，受控 128 通道 @ 1 kHz，开放 32/8 通道 @ 250 Hz | 4 头部 + 2 腕部 + 眼动 + 第三人称 | 约 350 h 受控 + 150 h 开放 |
+
+## 相关链接
+
+| 资源 | 链接 |
+|------|------|
+| 数据集主仓库 | [FlagOpen/HumanCOIN](https://github.com/FlagOpen/HumanCOIN) |
+| 中文 README | [README_zh-CN.md](https://github.com/FlagOpen/HumanCOIN/blob/main/README_zh-CN.md) |
+| 项目主页 | [flagopen.github.io/HumanCOIN](https://flagopen.github.io/HumanCOIN/) |
+| 技术报告 | [arXiv:2611.26434](https://arxiv.org/abs/2611.26434) |
+| 文档（中文） | [HumanCOIN-Doc/zh](https://flagopen.github.io/HumanCOIN-Doc/zh/) |
+| 文档（English） | [HumanCOIN-Doc](https://flagopen.github.io/HumanCOIN-Doc/) |
+| 数据门户 | [HumanCOIN-DataManager](https://flagopen.github.io/HumanCOIN-DataManager/) |
+| 数据读取包 | `pip install -U "humancoin>=0.1.1"` |
+| 引用 | [主仓库 Citation](https://github.com/FlagOpen/HumanCOIN#citation) |
+| 交流群 | [主仓库 Community](https://github.com/FlagOpen/HumanCOIN#community) |
+
+> **数据下载与读取不在本仓库。** 用数据门户下载仓库，用 `humancoin` 包读取；本仓库是产生这些数据的采集端。
+
+## 本仓库是什么
+
+本仓库是 HumanCOIN 的**采集程序**（多模态具身数据采集框架）：把 HumanCOIN 采集工位上的设备接入同一套进程编排、时钟与落盘约定，录完自动 QC，并打包成多频率 LeRobot 数据集。
 
 ```
 预检硬件 → 检查相机 → 抽队列(图纸/任务) → 逐项录制 + QC → 保留/重采 → 批量打包
@@ -11,7 +69,20 @@ ego 头环,一台电脑同时采集;录完一键打包成多频率 LeRobot 数�
    └──────────────  一条命令: python scripts/run_session_env.py ────┘
 ```
 
+它覆盖 HumanCOIN 采集流程的以下部分：
+
+- **设备接入**：ego 头环、USB/RealSense 相机、Pupil Neon 眼动、Curry/BrainCo/Intan/Blackrock EEG、WAVELETECH EMG、MANUS 手套、VIVE Tracker、UDP marker 等，全部可懒加载、可 dummy 试跑；
+- **统一录制**：每传感器独立子进程 + 两段式启动，所有设备首条数据就绪后才开始正式会话；
+- **故障保护**：录制中任一设备掉线/停流立即收摊，其余模态正常落盘；
+- **QC 与打包**：自动质量检查生成自包含网页报告，按 HumanCOIN 的格式打包为多频率 LeRobot 数据集。
+
+> 数据集的层级、场景/任务本体、标注、格式规范与训练接口以 [HumanCOIN 主仓库](https://github.com/FlagOpen/HumanCOIN) 和 [文档](https://flagopen.github.io/HumanCOIN-Doc/zh/) 为准。
+
 ---
+
+# 采集程序
+
+> 面向采集端部署与操作：硬件、安装、配置、启动、QC、打包与排障。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
 
@@ -777,10 +848,12 @@ python -m tests.eye.test_neon_eye_async       # 硬件 GUI 测试(需显示器)
 
 ## 版本
 
-当前版本 **v1.5.1**,完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **v1.5.3**,完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 | 版本 | 日期 | 主题 |
 |---|---|---|
+| **1.5.3** | 2026-10-15 | **开录首端 TimestampGap 根治**:写盘 worker 预热就绪后才 commit、才 RUN_START,消除首端丢帧空窗 |
+| **1.5.2** | 2026-09-30 | **QC 视频检查**:关键帧采样 + 模态并发,单会话 QC 明显提速 |
 | **1.5.1** | 2026-09-29 | **BrainCo 开录阻抗门禁**:BCIGo leadoff 检测取均值做通过率检查,不达标拒开;结果与 Curry 同 schema 落盘/打包 |
 | **1.5.0** | 2026-09-23 | **现场加固**:录制故障快速终止 + link_timeout 判死 + tracker 看门狗;QC 解码换 ffmpeg 管道(3 倍提速);配置模板化部署 |
 | 1.4.3 | 2026-09-21 | Curry 阻抗门禁、tracker 台数闸门、窗口边缘缺口检查、麦克风 ALSA 时间戳打包、辅助员控制台 |
@@ -788,6 +861,8 @@ python -m tests.eye.test_neon_eye_async       # 硬件 GUI 测试(需显示器)
 | 1.3.0 | 2026-09-17 | recorder 工厂下沉、collect_info.jsonl 唯一边车、meta.status 三档、RUN_START/END 硬门槛、台账门控 |
 | 1.2.0 | 2026-09-16 | 图纸模式、生理腕带、每日数据打包 pack_daily |
 | 1.1.0 | 2026-08-24 | EMG 逐帧时间戳重建、QC 网页 |
+
+> 1.5.2 与 1.5.3 的详细改动见 [CHANGELOG.md](CHANGELOG.md)；下面保留 v1.5.1 的改动概览。
 
 ## v1.5.1 改动概览
 
