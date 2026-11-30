@@ -133,3 +133,25 @@ def test_unknown_side_is_rejected(tmp_path):
     }
     with pytest.raises(RuntimeError, match="Center"):
         rec._poll(100.0)
+
+
+def test_pre_upgrade_pickled_state_gets_dedup_baselines(tmp_path):
+    """Windows spawn: a parent still holding the old module pickles a state
+    without the new de-dup baselines; the child (new code) must not crash on
+    its first poll."""
+    rec, _ = _make(tmp_path)
+    state = rec.__getstate__()
+    for key in ("_pub", "_glove_ids", "_glove_seen", "_glove_sides",
+                "_last_skel", "_last_ergo", "_last_emit_ts"):
+        state.pop(key, None)
+
+    child = ManusHandPoseRecorder.__new__(ManusHandPoseRecorder)
+    child.__setstate__(state)
+    assert child._last_skel is None
+    assert child._last_ergo is None
+    assert child._last_emit_ts == 0.0
+
+    child._pub = _FakePub()
+    child._glove_ids = [1, 2]
+    child._poll(100.0)
+    assert len(child._arr_buf["skeleton_positions"]) == 1

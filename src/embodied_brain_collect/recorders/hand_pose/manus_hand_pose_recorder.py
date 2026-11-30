@@ -30,6 +30,22 @@ class ManusHandPoseRecorder(BaseHandPoseRecorder):
         self._last_ergo: np.ndarray | None = None
         self._last_emit_ts = 0.0
 
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        # Windows spawn: the child re-imports this module but never runs
+        # __init__ — it is rebuilt from the parent's pickled state alone.  If
+        # the parent still holds a pre-upgrade module (e.g. a session runner
+        # that was already open when the code was pulled), that state has no
+        # de-dup baselines and the first _poll() crashes.  Guarantee them so a
+        # parent/child version skew cannot break recording.
+        self.__dict__.setdefault("_pub", None)
+        self.__dict__.setdefault("_glove_ids", [])
+        self.__dict__.setdefault("_glove_seen", set())
+        self.__dict__.setdefault("_glove_sides", {})
+        self.__dict__.setdefault("_last_skel", None)
+        self.__dict__.setdefault("_last_ergo", None)
+        self.__dict__.setdefault("_last_emit_ts", 0.0)
+
     # ---- lifecycle ----------------------------------------------------------
 
     def _open(self) -> bool:
