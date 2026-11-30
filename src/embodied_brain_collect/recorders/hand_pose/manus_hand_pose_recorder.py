@@ -12,7 +12,8 @@ class ManusHandPoseRecorder(BaseHandPoseRecorder):
     """Real MANUS Quantum Metaglove / Metaglove Pro.
 
     Connects to Manus Core via the SDK and records per-hand ergonomics
-    (40-ch finger joint angles) plus skeleton node positions/quaternions.
+    (40-ch finger joint angles) plus a 50-node skeleton (25 nodes/hand,
+    left 0-24, right 25-49).
     """
 
     config: HandPoseRecorderConfig
@@ -22,7 +23,12 @@ class ManusHandPoseRecorder(BaseHandPoseRecorder):
         self._pub = None          # ManusDataPublisher
         self._glove_ids: list[int] = []
         self._glove_seen: set[int] = set()   # 出过数据的手套(断开判定基线)
-        self._glove_sides: dict[int, str] = {}   # glove_id → "Left"/"Right"
+        self._glove_sides: dict[int, str] = {}   # glove_id → Side 枚举值
+        # 去重基线:SDK 只保留最后一帧快照,录制循环却以 1 kHz 轮询,
+        # 不比对就会把同一帧重复写 5~10 次(旧数据实测 82% 连续帧完全相同)
+        self._last_skel: tuple[np.ndarray, np.ndarray] | None = None
+        self._last_ergo: np.ndarray | None = None
+        self._last_emit_ts = 0.0
 
     # ---- lifecycle ----------------------------------------------------------
 
@@ -81,6 +87,13 @@ class ManusHandPoseRecorder(BaseHandPoseRecorder):
         self._pub.LoadCalibrationFiles()
         self._log(f"[hand_pose:manus] both gloves connected: "
                   f"ids={self._glove_ids}")
+        # 骨骼列序固定为 left 0-24 / right 25-49(打包端按 50 节点切);
+        # 把布局写进 npz 常量字段,后处理不必再靠猜。
+        self._static.update({
+            "skeleton_sides": np.asarray(["Left", "Right"], dtype=np.str_),
+            "skeleton_nodes_per_hand": np.asarray(
+                _NODES_PER_HAND, dtype=np.int32),
+        })
         # 不读首帧:手套是否真的在出数据由 launcher 的确认阶段判断
         return True
 
@@ -88,15 +101,20 @@ class ManusHandPoseRecorder(BaseHandPoseRecorder):
         if self._pub is None:
             return
 
-        # One combined frame per poll tick: left hand fills 0-19, right fills
-        # 20-39.  Appending one frame per glove would interleave left/right
-        # rows (each zeroed on the other hand's half) and make per-channel
+        # One combined frame per emitted sample: left hand fills ergo 0-19 and
+        # skeleton nodes 0-24, right hand fills 20-39 / 25-49.  Appending one
+        # row per glove would interleave left/right rows and make per-channel
         # time series sawtooth between value and zero.
         # The glove list is fixed at open time (both gloves required).
         ergo_flat = np.zeros(40, dtype=np.float32)
         have_ergo = False
-        skel_parts: list[tuple[np.ndarray, np.ndarray]] = []
-        have_skel = False
+        # Skeleton is laid out by side, not by the order GetLandscape() happens
+        # to enumerate the gloves in: left 0-24, right 25-49.  Without this the
+        # halves flip between sessions whenever the dongle reports right first.
+        skel_pos = np.full((2, _NODES_PER_HAND, 3), np.nan, dtype=np.float32)
+        skel_rot = np.full((2, _NODES_PER_HAND, 4), np.nan, dtype=np.float32)
+        have_skel = [False, False]
+        halves: set[int] = set()
 
         for gid in self._glove_ids:
             data = self._pub.GetGloveData(gid)
@@ -128,20 +146,71 @@ class ManusHandPoseRecorder(BaseHandPoseRecorder):
 
             # ---- skeleton ----
             if nodes:
-                have_skel = True
-                pos = np.array([n["position"] for n in nodes], dtype=np.float32)
-                rot = np.array([n["rotation"] for n in nodes], dtype=np.float32)
-                skel_parts.append((pos, rot))
+                side = data.get("side")
+                half = _SKELETON_HALF.get(side)
+                if half is None:
+                    raise RuntimeError(
+                        f"Manus 手套 {gid} 的 side={side!r} 不是 Left/Right "
+                        "— 无法确定骨架左右半区")
+                if half in halves:
+                    raise RuntimeError(
+                        f"两只手套都报告 {side} — 左右手识别错误,拒绝写入"
+                        "左右错位的骨架")
+                halves.add(half)
+                if len(nodes) != _NODES_PER_HAND:
+                    raise RuntimeError(
+                        f"Manus 手套 {gid} 骨骼节点数 {len(nodes)},期望 "
+                        f"{_NODES_PER_HAND}/手 — 节点布局变化,拒绝写入"
+                        "错位数据")
+                skel_pos[half] = np.asarray(
+                    [n["position"] for n in nodes], dtype=np.float32)
+                skel_rot[half] = np.asarray(
+                    [n["rotation"] for n in nodes], dtype=np.float32)
+                have_skel[half] = True
 
-        if have_ergo:
-            self._acc("ergo_timestamps", ts)
-            self._acc_arr("ergo_data", ergo_flat)
-        if have_skel:
-            self._acc("skeleton_timestamps", ts)
-            self._acc_arr("skeleton_positions",
-                          np.concatenate([p for p, _ in skel_parts], axis=0))
-            self._acc_arr("skeleton_rotations",
-                          np.concatenate([r for _, r in skel_parts], axis=0))
+        pos_flat = skel_pos.reshape(-1, 3)      # (50, 3): 左 0-24,右 25-49
+        rot_flat = skel_rot.reshape(-1, 4)
+        has_skel = any(have_skel)
+
+        # The SDK keeps its last snapshot until the next callback, while the
+        # record loop polls at up to 1 kHz and the gloves publish at ~100 Hz.
+        # Appending on every poll therefore writes the same frame 5-10 times
+        # under fresh PC timestamps (real session: 927 Hz, 82% identical
+        # frames).  Only a changed skeleton snapshot is a new frame; ergo is
+        # published with it, so a row is emitted for that frame only.  While
+        # the hand is still, a sample-and-hold keeps the native cadence
+        # instead of leaving a hole in the timeline.
+        skel_changed = self._last_skel is None or not (
+            np.array_equal(pos_flat, self._last_skel[0], equal_nan=True)
+            and np.array_equal(rot_flat, self._last_skel[1], equal_nan=True))
+        ergo_changed = self._last_ergo is None or not np.array_equal(
+            ergo_flat, self._last_ergo)
+        if has_skel:
+            emit = skel_changed
+        elif have_ergo:                 # ergo without skeleton is not expected
+            emit = ergo_changed
+        else:
+            emit = False
+        emit = emit or ((has_skel or have_ergo)
+                        and (ts - self._last_emit_ts) >= _SKELETON_HOLD_S)
+
+        if emit:
+            if have_ergo:
+                self._acc("ergo_timestamps", ts)
+                self._acc_arr("ergo_data", ergo_flat)
+                self._last_ergo = ergo_flat.copy()
+            if has_skel:
+                self._acc("skeleton_timestamps", ts)
+                self._acc_arr("skeleton_positions", pos_flat)
+                self._acc_arr("skeleton_rotations", rot_flat)
+                self._last_skel = (pos_flat.copy(), rot_flat.copy())
+            self._last_emit_ts = ts
+
+    def _reset_stream_state(self) -> None:
+        """commit 丢弃预热段后,别把预热最后一帧当成"已记录"而跳过。"""
+        self._last_skel = None
+        self._last_ergo = None
+        self._last_emit_ts = 0.0
 
     def _refresh_gloves(self) -> None:
         """Refresh glove list from landscape (handles late connections)."""
@@ -170,6 +239,15 @@ class ManusHandPoseRecorder(BaseHandPoseRecorder):
             self._pub.ShutDown()
             self._pub = None
             self._log("[hand_pose:manus] SDK shut down")
+
+
+# MANUS raw skeleton: 25 nodes per hand.  The saved 50-node layout is
+# side-pinned (left 0-24, right 25-49), matching pack_daily's reshape(-1,50,3).
+_NODES_PER_HAND = 25
+_SKELETON_HALF = {"Left": 0, "Right": 1}
+# Static hand: keep one sample per this window so the timeline stays continuous
+# even though every poll returns the same cached snapshot (gloves update ~100 Hz).
+_SKELETON_HOLD_S = 0.01
 
 
 # Map ErgonomicsDataType string (side-agnostic, as returned by

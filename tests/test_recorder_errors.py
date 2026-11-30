@@ -292,9 +292,10 @@ def test_manus_glove_stops_after_delivering(tmp_path):
             if not self.ok:
                 return None
             return {
+                "side": "Left" if gid == 101 else "Right",
                 "ergonomics": [{"type": "ThumbMCPSpread", "value": 0.5}],
                 "raw_nodes": [{"position": [0, 0, 0],
-                               "rotation": [0, 0, 0, 1]} for _ in range(50)],
+                               "rotation": [0, 0, 0, 1]} for _ in range(25)],
             }
 
     rec = ManusHandPoseRecorder(HandPoseRecorderConfig(
