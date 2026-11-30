@@ -1,5 +1,9 @@
 # HumanCOIN-Collect
 
+<p align="center">
+  <img src="assets/cover.jpg" alt="HumanCOIN：三层测量、代理信号与场景覆盖" width="100%">
+</p>
+
 **HumanCOIN 数据集的采集程序** —— 在一台采集机上并行接入 ego 头环、多路 RGB/深度相机、眼动、EEG、EMG、MANUS 数据手套与 VIVE Tracker，统一时钟录制、自动 QC，并打包为 HumanCOIN 的多频率 LeRobot 数据集。
 
 ![version](https://img.shields.io/badge/version-1.5.3-blue) ![python](https://img.shields.io/badge/python-3.10%2B-green)
