@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""每日数据打包 — 把当天采集的会话打包成 mf-lerobot 多频率数据集。
+"""每日数据打包 — 把当天采集的会话打包成 humancoin 多频率数据集。
 
 Usage::
 
@@ -13,10 +13,10 @@ Usage::
 个数据集。会话目录里有 ``qc_report.json``(``scripts/qc.py`` 产出)时,
 整体等级为 ERROR 的会话直接排除;特征集取各会话全部模态的并集,缺任一
 模态的会话整体剔除(而不是把该模态从数据集中去掉)。依赖 conda 环境
-collect 里已安装的 ``mf_lerobot`` 包(Multi-Frequency
-LeRobot 扩展,每传感器独立 parquet)。
+collect 里已安装的 ``humancoin`` 包(原 ``mf_lerobot``,
+每传感器独立 parquet)。
 
-流 → 特征映射(在 Multi-Frequency-LeRobot 的 convert_session_night 基础上
+流 → 特征映射(在 humancoin 的转换逻辑基础上
 新增 wristband,并按槽位目录自动发现视频流):
 
 ============================  ==================================  =====================
@@ -69,7 +69,7 @@ except ImportError:                      # 无 tqdm 时退化为无进度条
     tqdm = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-# mf_lerobot(带 torch 全家桶,冷启动 10s+)不在模块级导入 —— 预扫阶段
+# 打包后端(带 torch 全家桶,冷启动 10s+)不在模块级导入 —— 预扫阶段
 # 只需要 numpy;重依赖推迟到真正创建数据集时(write_* 内按需取路径常量),
 # 让打包一启动就先出 [probe]/[warn] 日志,而不是静默卡十几秒。
 from embodied_brain_collect.utils.media import ffprobe_count, media_tool  # noqa: E402
@@ -1192,10 +1192,11 @@ def write_video_timestamps(ds, key: str, ep_idx: int, rel_ts: np.ndarray) -> Non
     """写视频特征的时间戳 parquet(与 VideoFeature.save 同路径同格式)。"""
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from mf_lerobot.utils import DEFAULT_DATA_PATH
+    from embodied_brain_collect.packing_backend import load_backend
 
+    _, pack_utils, _ = load_backend()
     ep_chunk = ep_idx // 1000
-    fpath = ds.root / DEFAULT_DATA_PATH.format(
+    fpath = ds.root / pack_utils.DEFAULT_DATA_PATH.format(
         episode_chunk=ep_chunk, episode_index=ep_idx, feature_key=key)
     fpath.parent.mkdir(parents=True, exist_ok=True)
     table = pa.table({
@@ -1318,12 +1319,13 @@ def cut_video_aligned(src_mp4: Path, out_mp4: Path, all_ts: np.ndarray,
 def validate_video_outputs(ds, video_keys, ep_idx: int) -> None:
     """Require real video and timestamp files with identical, nonzero row counts."""
     import pyarrow.parquet as pq
-    from mf_lerobot.utils import DEFAULT_VIDEO_PATH, DEFAULT_DATA_PATH
+    from embodied_brain_collect.packing_backend import load_backend
 
+    _, pack_utils, _ = load_backend()
     for key in sorted(video_keys):
-        video = ds.root / DEFAULT_VIDEO_PATH.format(
+        video = ds.root / pack_utils.DEFAULT_VIDEO_PATH.format(
             episode_chunk=ep_idx // 1000, video_key=key, episode_index=ep_idx)
-        timestamps = ds.root / DEFAULT_DATA_PATH.format(
+        timestamps = ds.root / pack_utils.DEFAULT_DATA_PATH.format(
             episode_chunk=ep_idx // 1000, episode_index=ep_idx, feature_key=key)
         for path in (video, timestamps):
             if not path.is_file() or path.stat().st_size == 0:
@@ -1368,7 +1370,9 @@ def write_episode(ds, session_dir: Path, task_label: str, master_abs: np.ndarray
 
     # 视频:ffmpeg 按序号精确截段(不经逐帧解码/PNG),时间戳 parquet
     # 自行写出;特征从 _features 移除,save_episode 不再处理它们
-    from mf_lerobot.utils import DEFAULT_VIDEO_PATH
+    from embodied_brain_collect.packing_backend import load_backend
+
+    _, pack_utils, _ = load_backend()
     for slot, entries in video_slots.items():
         for npz_name, ts_key, mp4_name, suffix in entries:
             npz_p = session_dir / slot / npz_name
@@ -1381,7 +1385,7 @@ def write_episode(ds, session_dir: Path, task_label: str, master_abs: np.ndarray
                 continue
             key = video_feature_key(suffix)
             n = cut_video_aligned(
-                mp4_p, ds.root / DEFAULT_VIDEO_PATH.format(
+                mp4_p, ds.root / pack_utils.DEFAULT_VIDEO_PATH.format(
                     episode_chunk=ep_idx // 1000, video_key=key,
                     episode_index=ep_idx),
                 all_ts, win, t0, key, int(MASTER_FPS))
@@ -1396,7 +1400,7 @@ def write_episode(ds, session_dir: Path, task_label: str, master_abs: np.ndarray
             print(f"  {key}: 精确截段 {n} 帧 @{MASTER_FPS:.0f}fps")
 
     # 音频:按块投喂 AudioFeature(时间戳 = 块首采样),窗口裁剪按块起始。
-    # mf_lerobot 在 save_episode 时统一写 wav + 索引 parquet 并校验一致性。
+    # 打包后端在 save_episode 时统一写 wav + 索引 parquet 并校验一致性。
     # 本会话没有音频时不喂 —— 走下面的 dropped 机制跳过该特征。
     mic = load_microphone_index(session_dir)
     if mic is not None and MICROPHONE_KEY in ds._features:
@@ -1633,7 +1637,7 @@ def write_collect_meta(out: Path, sessions: list[dict]) -> None:
       session meta.yaml 顶层的快照;旧会话的包壳快照自动拆包,再旧按
       environment 路径重建);tasks 模式为 null。
 
-    info.json 保持 mf_lerobot 写下的 LeRobot 标准字段,不再携带任何额外
+    info.json 保持打包后端写下的 LeRobot 标准字段,不再携带任何额外
     信息 —— 读数据集时以本文件为元数据入口。
     """
     from embodied_brain_collect.session import environment as env_mod
@@ -1905,17 +1909,19 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         shutil.rmtree(args.out)
 
-    if "mf_lerobot" not in sys.modules:    # 已被预热/上一条加载过则免提示
-        print("[pack] 加载打包依赖(mf_lerobot / torch,冷启动约 10s)…",
+    from embodied_brain_collect.packing_backend import load_backend
+
+    Dataset, _, pack_name = load_backend()
+    if pack_name not in sys.modules:    # 已被预热/上一条加载过则免提示
+        print(f"[pack] 加载打包依赖({pack_name} / torch,冷启动约 10s)…",
               flush=True)
-    from mf_lerobot import MultiFrequencyLeRobotDataset
-    ds = MultiFrequencyLeRobotDataset.create(
+    ds = Dataset.create(
         repo_id=args.out.name, fps=MASTER_FPS,
         features=specs, root=args.out, use_videos=True,
         save_threads=args.save_threads,
     )
 
-    # info.json 保持 mf_lerobot 写下的 LeRobot 标准字段 —— 采集版本/硬件/
+    # info.json 保持打包后端写下的 LeRobot 标准字段 —— 采集版本/硬件/
     # 采集信息等额外信息一律进 meta/collect_info.jsonl(见 write_collect_meta)
 
     video_keys = [k for k, ft in specs.items() if ft.get("dtype") == "video"]

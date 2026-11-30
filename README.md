@@ -105,7 +105,7 @@ It covers these parts of the HumanCOIN collection flow:
 - [How it works & failure protection](#how-it-works-two-phase-startup)
 - [Collection modes & operator guide](#collection-modes-drawing-mode--task-list-mode)
 - [Configuration](#configuration)
-- [Packing & QC](#packing-details-mf-lerobot)
+- [Packing & QC](#packing-details-humancoin)
 - [Scripts & directory layout](#scripts)
 - [Data format & timestamps](#data-format-and-timestamps)
 - [Stim programs](#stim-programs)
@@ -144,7 +144,7 @@ flowchart LR
     PROC --> D[("session directory<br/>npz + mp4 + meta + QC")]
 ```
 
-One launcher manages all sensors in parallel (one process per sensor); recording starts only after every device has produced its first data. Video is encoded frame-accurately with libx265. After each take, quality checks run automatically and produce a self-contained HTML report. At the end of a session, one command packs the day's data into an **mf-lerobot multi-frequency dataset** (one Parquet per sensor, aligned on read by time windows).
+One launcher manages all sensors in parallel (one process per sensor); recording starts only after every device has produced its first data. Video is encoded frame-accurately with libx265. After each take, quality checks run automatically and produce a self-contained HTML report. At the end of a session, one command packs the day's data into an **humancoin multi-frequency dataset** (one Parquet per sensor, aligned on read by time windows).
 
 **Since v1.5.0, recording is protected end to end**: if any device drops or stalls mid-take, the launcher stops the take immediately and the other modalities still save normally — no more sessions recorded with a dead device (see [Failure protection during recording](#failure-protection-during-recording-v150)).
 
@@ -212,12 +212,10 @@ pip install -e third_party/manus_glove
 
 ### 4. Data packing (optional, packing machine only)
 
-The packing machine also needs the `mf_lerobot` package from the sibling project [Multi-Frequency-LeRobot](https://github.com/Koorye/Multi-Frequency-LeRobot). Clone it **next to this repository** and install it editable:
+The packing machine also needs the `humancoin` package (the former `mf_lerobot`, now part of [FlagOpen/HumanCOIN](https://github.com/FlagOpen/HumanCOIN)):
 
 ```bash
-git clone https://github.com/Koorye/Multi-Frequency-LeRobot.git ../Multi-Frequency-LeRobot
-pip install -e ../Multi-Frequency-LeRobot
-python -m pip install lerobot==0.3.3
+python -m pip install "humancoin>=0.1.1"
 ```
 
 ### 5. First deployment: generate site configs from templates
@@ -468,8 +466,8 @@ data/lerobot/2026-09-15-100029-100521/
 Read it:
 
 ```python
-from mf_lerobot import MultiFrequencyLeRobotDataset
-ds = MultiFrequencyLeRobotDataset(
+from humancoin import HumanCOINDataset
+ds = HumanCOINDataset(
     repo_id="2026-09-15-100029-100521",
     root="data/lerobot/2026-09-15-100029-100521")
 item = ds[100]   # dict of all sensors aligned to the time window
@@ -521,11 +519,11 @@ recorders:
 
 The environment variable `EMBODIED_BRAIN_COLLECT_CONFIGS` can point to another config directory (testing/multi-deployment).
 
-## Packing details (mf-lerobot)
+## Packing details (humancoin)
 
 > There is also **single-session packing**: `scripts/pack_episode.py <session-dir>` packs one session into a standalone dataset. The entry script with `--pack-episode` (or session.yaml `pack_episode: true`) runs it automatically after each take if QC is clean and the operator keeps it (n/q); output mirrors the save path `data/lerobot/<batch-root>/<session-name>`.
 
-Built on the sibling project `mf_lerobot` (Multi-Frequency LeRobot): **each sensor is stored independently as a time-indexed parquet at its native rate**, and streams are dynamically aligned by time window at read time — no upsampling/downsampling, no loss of original time precision.
+Built on the `humancoin` package (formerly `mf_lerobot`, in [FlagOpen/HumanCOIN](https://github.com/FlagOpen/HumanCOIN)): **each sensor is stored independently as a time-indexed parquet at its native rate**, and streams are dynamically aligned by time window at read time — no upsampling/downsampling, no loss of original time precision.
 
 ```mermaid
 flowchart LR
@@ -539,7 +537,7 @@ flowchart LR
         T["independent 30Hz master timeline<br/>RUN_START = t0"]
         A["content-anchored precise cut<br/>(CFR duplicate-frame correction)"]
     end
-    subgraph OUT["mf-lerobot dataset"]
+    subgraph OUT["humancoin dataset"]
         O1["videos/*.mp4<br/>cut and aligned to the master timeline"]
         O2["data/*.parquet<br/>independent timeline per feature"]
         O3["meta/info.json"]
@@ -608,7 +606,7 @@ QC does not change the recording result; it is for reference only (a session tha
 | `scripts/check_vive.py` | VIVE tracker check: real-perspective 3D live view of each tracker's position/pose/trail (+X screen-left / image left matches the scene), verify role binding (`--list` only lists devices) |
 | `scripts/setup/configure_steamvr_null.py` | **SteamVR Null Driver headless setup**: point at the Steam directory to edit two default.vrsettings (`--dry-run` preview / automatic `.bak` / `--restore` rollback / idempotent); guide: `docs/vive_tracker.md` |
 | `scripts/assist_console.py` | Assist console: stim screen mirror + third-camera live split screen (config `configs/assist_console.yaml`) |
-| `scripts/pack_daily.py` | **Daily packing**: pack the sessions under a batch root by date into an mf-lerobot dataset |
+| `scripts/pack_daily.py` | **Daily packing**: pack the sessions under a batch root by date into a humancoin dataset |
 | `scripts/pack_daily_fast.py` | Multi-process accelerated version of the above: lightweight index for pre-scan, pipelined overlap, same usage (adds `--workers N`, default 4) |
 | `scripts/pack_episode.py` | Single-session packing: one session directory → one standalone dataset (handy for sending a single take to training/replay/QC); built-in fast path (lightweight pre-scan / parallel video cuts / no per-sample tqdm, `--workers N`) |
 | `scripts/session_summary.py` | Summarize existing data: throughput, task coverage, quality issue statistics |

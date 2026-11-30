@@ -105,7 +105,7 @@ HumanCOIN 是一个 **12,500 小时的第一视角操作数据集**：在统一�
 - [工作原理与故障保护](#工作原理两段式启动)
 - [采集模式与采集员操作](#采集模式图纸模式--任务列表模式)
 - [配置文件](#配置文件)
-- [数据打包与 QC](#数据打包详解mf-lerobot)
+- [数据打包与 QC](#数据打包详解humancoin)
 - [脚本与目录结构](#脚本一览)
 - [数据格式与时间戳](#数据格式与时间戳)
 - [刺激程序](#刺激程序)
@@ -146,7 +146,7 @@ flowchart LR
 
 一个 launcher 并行管理所有传感器（每传感器独立进程），所有设备**首条数据就绪后
 统一开录**；视频统一 libx265 帧精确编码；录完自动跑质量检查并生成自包含网页
-报告；采集结束后一条命令把当天数据打包成 **mf-lerobot 多频率数据集**（每传感器
+报告；采集结束后一条命令把当天数据打包成 **humancoin 多频率数据集**（每传感器
 独立 parquet,查询时按时间窗对齐）。
 
 **v1.5.0 起录制全程有故障保护**：任一路设备在录制中途掉线/停流,launcher 立即
@@ -223,14 +223,10 @@ pip install -e third_party/manus_glove
 
 ### 4. 数据打包（可选,打包机需要）
 
-还需要姊妹项目
-[Multi-Frequency-LeRobot](https://github.com/Koorye/Multi-Frequency-LeRobot)
-的 `mf_lerobot` 包：克隆到与本仓库**同级的目录**,editable 安装：
+还需要 [humancoin](https://github.com/FlagOpen/HumanCOIN) 包（原 `mf_lerobot`）：
 
 ```bash
-git clone https://github.com/Koorye/Multi-Frequency-LeRobot.git ../Multi-Frequency-LeRobot
-pip install -e ../Multi-Frequency-LeRobot
-python -m pip install lerobot==0.3.3
+python -m pip install "humancoin>=0.1.1"
 ```
 
 ### 5. 首次部署:从模板生成工位配置
@@ -538,8 +534,8 @@ data/lerobot/2026-09-15-100029-100521/
 读取：
 
 ```python
-from mf_lerobot import MultiFrequencyLeRobotDataset
-ds = MultiFrequencyLeRobotDataset(
+from humancoin import HumanCOINDataset
+ds = HumanCOINDataset(
     repo_id="2026-09-15-100029-100521",
     root="data/lerobot/2026-09-15-100029-100521")
 item = ds[100]   # 各传感器按时间窗对齐后的字典
@@ -595,14 +591,14 @@ recorders:
 
 环境变量 `EMBODIED_BRAIN_COLLECT_CONFIGS` 可指向其他配置目录（测试/多部署）。
 
-## 数据打包详解（mf-lerobot）
+## 数据打包详解（humancoin）
 
 > 另有**单条打包**：`scripts/pack_episode.py <会话目录>` 把一条会话
 > 打成独立数据集；入口脚本带 `--pack-episode`（或 session.yaml
 > `pack_episode: true`）时,每条录完且 QC 无错、操作员保留(n/q)
 > 后自动执行,输出镜像保存路径 `data/lerobot/<班次根>/<会话名>`。
 
-基于姊妹项目 `mf_lerobot`（Multi-Frequency LeRobot）实现：**每个传感器以
+基于 `humancoin` 包（原 `mf_lerobot`，现位于 [FlagOpen/HumanCOIN](https://github.com/FlagOpen/HumanCOIN)）实现：**每个传感器以
 原生采样率独立存为一个时间索引 parquet**,读取时按时间窗口动态对齐——
 不做任何上采样/下采样,不丢原始时间精度。
 
@@ -618,7 +614,7 @@ flowchart LR
         T["独立 30Hz 主时间轴<br/>RUN_START 为 0 点"]
         A["内容锚定精确截段<br/>(CFR 重复帧校正)"]
     end
-    subgraph OUT["mf-lerobot 数据集"]
+    subgraph OUT["humancoin 数据集"]
         O1["videos/*.mp4<br/>截段对齐主时间轴"]
         O2["data/*.parquet<br/>每特征独立时间线"]
         O3["meta/info.json"]
@@ -702,7 +698,7 @@ n/r/f/q——残缺数据的 QC 结论没有意义还拖时间）。
 | `scripts/check_vive.py` | VIVE tracker 体检：真实透视 3D 实时显示每台位置/姿态/轨迹(+X 屏幕左/画面左右与面朝场景一致),核对角色绑定（--list 只列出设备） |
 | `scripts/setup/configure_steamvr_null.py` | **SteamVR Null Driver 无头显配置**：输入 Steam 目录自动改两个 default.vrsettings（--dry-run 预览 / 自动 .bak / --restore 回滚 / 幂等可重跑）,教程见 `docs/vive_tracker.md` |
 | `scripts/assist_console.py` | 辅助员控制台：stim 屏幕镜像 + 第三相机实时画面分屏显示(配置 `configs/assist_console.yaml`) |
-| `scripts/pack_daily.py` | **每日数据打包**：按日期把批次根下的会话打包成 mf-lerobot 数据集 |
+| `scripts/pack_daily.py` | **每日数据打包**：按日期把批次根下的会话打包成 humancoin 数据集 |
 | `scripts/pack_daily_fast.py` | 同上的多进程加速版：预扫走轻量索引、流水线重叠,用法一致（另加 `--workers N`,默认 4） |
 | `scripts/pack_episode.py` | 单条打包：一个会话目录 → 一份独立数据集(方便单条送训练/回放/质检);内建 fast 版加速(轻量预扫/视频截段并行重叠/无逐样本 tqdm,`--workers N`) |
 | `scripts/session_summary.py` | 现有数据汇总：产量、任务覆盖、质量问题统计 |

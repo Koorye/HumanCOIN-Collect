@@ -553,7 +553,7 @@ _PACK_WARM = threading.Event()
 
 
 def warm_pack_dependencies() -> None:
-    """后台预载打包重依赖(mf_lerobot → torch,冷启动 ~11s)。
+    """后台预载打包重依赖(humancoin/旧 mf_lerobot → torch,冷启动 ~11s)。
 
     torch/lerobot 是第三方库写死的 import,新建进程就免不了;能做的是
     把它挪出等待路径 —— 开录前后台线程先拉起来(与看队列/摆场/QC 的
@@ -565,7 +565,10 @@ def warm_pack_dependencies() -> None:
 
     def _load():
         try:
-            import mf_lerobot  # noqa: F401
+            try:
+                import humancoin  # noqa: F401
+            except ImportError:
+                import mf_lerobot  # noqa: F401
         except Exception as exc:  # noqa: BLE001
             print(f"[launcher] 打包依赖预热失败: {type(exc).__name__}: {exc}")
         _PACK_WARM.set()

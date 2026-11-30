@@ -14,7 +14,7 @@
    重叠;大数组经管道回传,内存峰值约为两个会话的流数据。
 4. 去掉逐样本 tqdm(每样本开销可观),改为每个流写完打印样本数。
 
-mf_lerobot 的 add_frame 逐样本 API 决定写帧循环仍在主进程串行;
+打包后端（humancoin / 旧 mf_lerobot）的 add_frame 逐样本 API 决定写帧循环仍在主进程串行;
 加速 = 更轻的预扫 + 视频编码/流装载与写帧的流水线重叠。
 
 用法与 pack_daily.py 完全一致,另加::
@@ -23,7 +23,7 @@ mf_lerobot 的 add_frame 逐样本 API 决定写帧循环仍在主进程串行;
     --save-threads N    save_episode 特征级并行线程数(默认 8;1=串行;
                         与 --workers 的视频截段进程池无关)
 
-依赖 conda 环境 collect(mf_lerobot)。Windows spawn 子进程有数秒
+依赖 conda 环境 collect(humancoin/旧 mf_lerobot)。Windows spawn 子进程有数秒
 导入开销,会话/视频很少时收益缩小;要完全复刻原版行为用原脚本。
 """
 
@@ -57,7 +57,7 @@ from pack_daily import (  # noqa: E402
     write_collect_meta, write_qc_meta,
 )
 
-# mf_lerobot(连带 torch,冷启动 10s+)不进模块级 import:本模块会被
+# 打包后端(连带 torch,冷启动 10s+)不进模块级 import:本模块会被
 # spawn 子进程作为 worker 函数的所属模块重新导入(本脚本的进程池,以及
 # pack_episode 移植版),模块级重依赖会让每个子进程白付一次 torch 冷启动。
 # 需要处(main / _write_timestamps_parquet)函数内懒加载。
@@ -230,9 +230,10 @@ def _write_timestamps_parquet(root: Path, key: str, ep_idx: int,
     """= pack_daily.write_video_timestamps,root 显式传参(worker 无 ds)。"""
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from mf_lerobot.utils import DEFAULT_DATA_PATH
+    from embodied_brain_collect.packing_backend import load_backend
 
-    fpath = root / DEFAULT_DATA_PATH.format(
+    _, pack_utils, _ = load_backend()
+    fpath = root / pack_utils.DEFAULT_DATA_PATH.format(
         episode_chunk=ep_idx // 1000, episode_index=ep_idx, feature_key=key)
     fpath.parent.mkdir(parents=True, exist_ok=True)
     table = pa.table({
@@ -544,15 +545,16 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             shutil.rmtree(args.out)
 
-        from mf_lerobot import MultiFrequencyLeRobotDataset
-        from mf_lerobot.utils import DEFAULT_VIDEO_PATH
-        ds = MultiFrequencyLeRobotDataset.create(
+        from embodied_brain_collect.packing_backend import load_backend
+
+        Dataset, pack_utils, _ = load_backend()
+        ds = Dataset.create(
             repo_id=args.out.name, fps=MASTER_FPS,
             features=specs, root=args.out, use_videos=True,
             save_threads=args.save_threads,
         )
 
-        # info.json 保持 mf_lerobot 写下的 LeRobot 标准字段 —— 额外信息
+        # info.json 保持打包后端写下的 LeRobot 标准字段 —— 额外信息
         # 一律进 meta/collect_info.jsonl(与原版一致)
 
         video_keys = [k for k, ft in specs.items() if ft.get("dtype") == "video"]
@@ -572,7 +574,7 @@ def main(argv: list[str] | None = None) -> int:
                         key = video_feature_key(suffix)
                         if key not in video_keys:
                             continue
-                        out_mp4 = ds.root / DEFAULT_VIDEO_PATH.format(
+                        out_mp4 = ds.root / pack_utils.DEFAULT_VIDEO_PATH.format(
                             episode_chunk=ep_idx // 1000, video_key=key,
                             episode_index=ep_idx)
                         vid_futs[(i, suffix)] = video_pool.submit(

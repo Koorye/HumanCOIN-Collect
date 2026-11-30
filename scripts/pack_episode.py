@@ -31,7 +31,7 @@ RUN_START/RUN_END 窗口拒绝对齐(--full 显式全量除外),视频容器帧�
 4. save_episode 特征级并行(--save-threads,默认 8;1=串行):每个特征
    写各自的 parquet/wav + stats,线程池重叠执行。
 
-mf_lerobot 的 add_frame 逐样本 API 决定写帧循环仍在主进程串行。
+打包后端（humancoin / 旧 mf_lerobot）的 add_frame 逐样本 API 决定写帧循环仍在主进程串行。
 launcher 侧的 --pack-episode(run_session / launcher)在每条录完保留后
 自动调用本脚本;也可随时对历史会话手动执行。
 """
@@ -74,7 +74,7 @@ from pack_daily_fast import (  # noqa: E402
 
 _SESSION_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{2}-\d{2}-\d{2})$")
 
-# mf_lerobot 的落盘路径契约镜像:视频截段要在 mf_lerobot/torch 导入完成
+# 打包后端的落盘路径契约镜像:视频截段要在 打包后端/torch 导入完成
 # 之前提交(冷启动 ~10s 被截段完全覆盖),路径格式只能先本地复刻;
 # 导入完成后与模块常量核对,上游演进漂移时立刻暴露而不是写错位置
 _VIDEO_PATH_FMT = ("videos/chunk-{episode_chunk:03d}/{video_key}/"
@@ -191,7 +191,7 @@ def _publish_output(staged: Path, target: Path, force: bool) -> None:
         raise
 
 
-# ── worker:视频截段(不 import mf_lerobot,spawn 子进程免 torch 冷启动)────
+# ── worker:视频截段(不 import 打包后端,spawn 子进程免 torch 冷启动)────
 
 def _cut_video_job(slot_dir: str, npz_name: str, ts_key: str, mp4_name: str,
                    out_mp4: str, out_parquet: str, ep_idx: int, win: tuple,
@@ -199,7 +199,7 @@ def _cut_video_job(slot_dir: str, npz_name: str, ts_key: str, mp4_name: str,
     """进程池入口:一路视频的截段 + 时间戳 parquet。
 
     与 pack_daily_fast._cut_video_job 同一件事,两处不同:parquet 路径由
-    主进程算好传入(worker 不必 import mf_lerobot);stdout 捕获回放一致。
+    主进程算好传入(worker 不必 import 打包后端);stdout 捕获回放一致。
     源文件/索引缺失、零帧或截段失败均抛错,整条打包失败。
     """
     d = Path(slot_dir)
@@ -284,7 +284,7 @@ def _write_episode(ds, session_dir: Path, task_label: str,
         print(f"  {res.key}: 精确截段 {res.n} 帧 @{MASTER_FPS:.0f}fps")
 
     # 音频:按块投喂 AudioFeature(时间戳 = 块首采样),窗口裁剪按块起始。
-    # mf_lerobot 在 save_episode 时统一写 wav + 索引 parquet 并校验一致性。
+    # 打包后端在 save_episode 时统一写 wav + 索引 parquet 并校验一致性。
     # 本会话没有音频时不喂 —— 走下面的 dropped 机制跳过该特征。
     mic = load_microphone_index(session_dir)
     if mic is not None and MICROPHONE_KEY in ds._features:
@@ -360,21 +360,22 @@ def _main(argv: list[str] | None = None, *, gated: bool = True) -> int:
     def _phase(msg: str) -> None:
         print(f"[+{time.perf_counter() - t_start:6.1f}s] {msg}", flush=True)
 
-    # ---- mf_lerobot/torch 预加载(后台线程,冷启动 ~10s):与预扫、视频 ----
+    # ---- 打包后端/torch 预加载(后台线程,冷启动 ~10s):与预扫、视频 ----
     # 截段(独立进程池)、npz 装载完全重叠;join 推迟到创建数据集之前
     _mf: dict[str, object] = {}
 
     def _preload_mf() -> None:
         try:
-            from mf_lerobot import MultiFrequencyLeRobotDataset
-            from mf_lerobot import utils as mf_utils
-            _mf["dataset"] = MultiFrequencyLeRobotDataset
+            from embodied_brain_collect.packing_backend import load_backend
+            Dataset, mf_utils, pack_name = load_backend()
+            _mf["dataset"] = Dataset
             _mf["utils"] = mf_utils
+            _mf["name"] = pack_name
         except BaseException as exc:          # join 处统一抛出
             _mf["error"] = exc
 
-    if "mf_lerobot" not in sys.modules:    # 已被预热/上一条加载过则免提示
-        print("[pack] 后台预加载 mf_lerobot/torch(与预扫/截段/装载重叠)…",
+    if "humancoin" not in sys.modules and "mf_lerobot" not in sys.modules:
+        print("[pack] 后台预加载打包依赖/torch(与预扫/截段/装载重叠)…",
               flush=True)
     preload = threading.Thread(target=_preload_mf, daemon=True,
                                name="mf-preload")
@@ -466,7 +467,7 @@ def _main(argv: list[str] | None = None, *, gated: bool = True) -> int:
         video_keys = set(required_video_keys)
 
         # ---- 视频截段全部提前提交:独立进程池,与 npz 装载、写帧循环重叠 ----
-        # 提交先于 mf_lerobot 就绪:输出目录全新,episode 恒为 0,路径用镜像
+        # 提交先于打包后端就绪:输出目录全新,episode 恒为 0,路径用镜像
         # 常量(导入后核对),torch 冷启动被截段完全覆盖。
         # (ego_headband 一槽多路:每个 <name> 是独立 entry/特征,逐 entry 提交)
         jobs = [(slot, npz_name, ts_key, mp4_name, suffix)
@@ -509,9 +510,9 @@ def _main(argv: list[str] | None = None, *, gated: bool = True) -> int:
                     raise _mf["error"]
                 if (_mf["utils"].DEFAULT_VIDEO_PATH != _VIDEO_PATH_FMT
                         or _mf["utils"].DEFAULT_DATA_PATH != _DATA_PATH_FMT):
-                    raise RuntimeError("mf_lerobot 路径契约变化 — 请同步更新 "
+                    raise RuntimeError("打包后端路径契约变化 — 请同步更新 "
                                        "pack_episode 的镜像常量")
-                _phase("mf_lerobot 就绪,创建数据集…")
+                _phase("打包后端就绪,创建数据集…")
                 ds = _mf["dataset"].create(
                     repo_id=repo_id, fps=MASTER_FPS,
                     features=specs, root=out, use_videos=True,
