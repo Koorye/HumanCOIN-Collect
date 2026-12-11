@@ -56,6 +56,23 @@ def _s16_be(b):
     return struct.unpack(">h", b)[0]
 
 
+def _decode_imu(payload: bytes):
+    """BB 包载荷(24 B)→ (gyro rad/s, accel m/s²)。
+
+    按说明书:载荷第 1-2 字节保留,第 3-8 字节为三轴陀螺,第 9-14 字节
+    为三轴加速度,均为 16 位有符号大端。有线版保留字节同样非零
+    (实测 02 68 一类),绝不能从第 1 字节起读。
+    """
+    return (
+        (_s16_be(payload[2:4]) * GYRO_SCALE,
+         _s16_be(payload[4:6]) * GYRO_SCALE,
+         _s16_be(payload[6:8]) * GYRO_SCALE),
+        (_s16_be(payload[8:10]) * ACC_SCALE,
+         _s16_be(payload[10:12]) * ACC_SCALE,
+         _s16_be(payload[12:14]) * ACC_SCALE),
+    )
+
+
 def _auto_detect_port() -> str | None:
     from serial.tools import list_ports
     for p in list_ports.comports():
@@ -161,18 +178,10 @@ class WeiliEmgRecorder(BaseEmgRecorder):
                     "data": [_s24_be(payload[3 * c:3 * c + 3]) for c in range(8)],
                 })
             else:
+                gyro, accel = _decode_imu(payload)
                 frames.append({
                     "type": "imu", "ts": ts, "sn": sn,
-                    "gyro": (
-                        _s16_be(payload[0:2]) * GYRO_SCALE,
-                        _s16_be(payload[2:4]) * GYRO_SCALE,
-                        _s16_be(payload[4:6]) * GYRO_SCALE,
-                    ),
-                    "accel": (
-                        _s16_be(payload[6:8]) * ACC_SCALE,
-                        _s16_be(payload[8:10]) * ACC_SCALE,
-                        _s16_be(payload[10:12]) * ACC_SCALE,
-                    ),
+                    "gyro": gyro, "accel": accel,
                 })
 
         for f in frames:
