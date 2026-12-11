@@ -15,21 +15,99 @@
 相机来源由 ``cameras`` 段逐条配置(标题 + 端口),端口要与 recorders.yaml
 里对应 recorder 的 ``preview_port`` / 头环的 ``preview_ports`` 一致 ——
 第三视角、腕部相机、头环四路鱼眼里的任意一路或多路都能同屏显示。
+
+相机区底部可显示"今日有效采集"进度条(``progress: true``):统计
+``progress_root`` 下当天 status=success 的会话运行窗口之和,满格对应
+``progress_hours`` 小时(默认 2h)。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import socket
 import sys
 import threading
+import time
+from datetime import datetime
+from pathlib import Path
 
 import cv2
 import numpy as np
 
 #: 没有 cameras 段时的兜底(兼容旧配置的单口 camera_port)
 _DEFAULT_CAMERAS = [{"title": "third camera(采集员)", "port": 9996}]
+
+_SRC = Path(__file__).resolve().parents[3]   # 仓库根目录
+
+
+def _fmt_hm(seconds: float) -> str:
+    s = int(round(seconds))
+    h, rem = divmod(s, 3600)
+    m = rem // 60
+    return f"{h} 小时 {m:02d} 分" if h else f"{m} 分"
+
+
+def _scan_today_valid(root: Path) -> tuple[float, int]:
+    """当天有效采集时长与条数。
+
+    有效 = meta.yaml ``status: success`` 且 qc_report.json 有运行窗口;
+    目录名是本地的 yyyy-MM-dd-HH-mm-ss,扫描 root 下一层与
+    root/<班次根>/ 下一层的当天目录(跳过 lerobot 打包产物)。
+    """
+    import yaml
+    prefix = datetime.now().strftime("%Y-%m-%d")
+    try:
+        children = sorted(p for p in root.iterdir() if p.is_dir())
+    except OSError:
+        return 0.0, 0
+    candidates: list[Path] = []
+    for p in children:
+        if p.name == "lerobot":
+            continue
+        if p.name.startswith(prefix):
+            candidates.append(p)
+            continue
+        try:
+            candidates.extend(q for q in sorted(p.iterdir())
+                              if q.is_dir() and q.name.startswith(prefix))
+        except OSError:
+            pass
+
+    total, n = 0.0, 0
+    for d in candidates:
+        meta_p, qc_p = d / "meta.yaml", d / "qc_report.json"
+        if not meta_p.is_file() or not qc_p.is_file():
+            continue
+        try:
+            meta = yaml.safe_load(meta_p.read_text(encoding="utf-8")) or {}
+            if str(meta.get("status", "")).strip().lower() != "success":
+                continue
+            with open(qc_p, encoding="utf-8") as f:
+                qc = json.load(f)
+        except (OSError, ValueError):
+            continue
+        w = qc.get("window") or {}
+        t0, t1 = w.get("t0"), w.get("t1")
+        if t0 is None or t1 is None:
+            continue
+        span = float(t1) - float(t0)
+        if span > 0:
+            total += span
+            n += 1
+    return total, n
+
+
+def _progress_loop(root: Path, holder: dict, stop: threading.Event,
+                   interval: float = 30.0) -> None:
+    while not stop.is_set():
+        try:
+            secs, n = _scan_today_valid(root)
+            holder["seconds"], holder["count"] = secs, n
+        except Exception:
+            pass
+        stop.wait(interval)
 
 
 def load_config() -> dict:
@@ -152,6 +230,9 @@ def main(argv: list[str] | None = None) -> int:
     show_camera = bool(cfg.get("camera", True)) and not args.no_camera
     cameras = resolve_cameras(cfg, args.camera_port) if show_camera else []
     fps = args.fps if args.fps is not None else float(cfg.get("fps", 30))
+    show_progress = bool(cfg.get("progress", True))
+    progress_hours = max(float(cfg.get("progress_hours", 2.0) or 2.0), 0.1)
+    progress_holder: dict = {"seconds": 0.0, "count": 0}
     layout = str(args.layout or cfg.get("layout", "auto")).lower()
     # stim 区占整屏的比例(竖屏=高度占比,横屏=宽度占比),其余给相机区
     split = float(cfg.get("split", 0.5))
@@ -160,7 +241,8 @@ def main(argv: list[str] | None = None) -> int:
           f"mirror={show_mirror} cameras="
           + (", ".join(f"{c['title']}@{c['port']}" for c in cameras)
              if cameras else "(无)")
-          + f" fps={fps}")
+          + f" fps={fps}"
+          + (f" progress=0→{progress_hours:g}h" if show_progress else ""))
 
     import pygame
     from ..stim.base_stim import _FONT_CANDIDATES, _find_font
@@ -215,6 +297,15 @@ def main(argv: list[str] | None = None) -> int:
                          args=(stim_display, 12.0, stop_evt, holder),
                          daemon=True).start()
 
+    # --- 今日有效采集进度(后台每 30s 重扫,不阻塞渲染) ---
+    if show_progress:
+        proot = Path(str(cfg.get("progress_root") or "data"))
+        if not proot.is_absolute():
+            proot = _SRC / proot
+        threading.Thread(target=_progress_loop,
+                         args=(proot, progress_holder, stop_evt),
+                         daemon=True, name="progress-scan").start()
+
     clock = pygame.time.Clock()
     frames: dict[int, np.ndarray] = {}      # 面板序号 -> 最新 RGB 帧
 
@@ -229,6 +320,28 @@ def main(argv: list[str] | None = None) -> int:
     def label(rect: pygame.Rect, text: str) -> None:
         screen.blit(font_small.render(text, True, (170, 170, 170)),
                     (rect.x + 10, rect.y + 8))
+
+    def draw_progress(rect: pygame.Rect) -> None:
+        """今日有效采集进度条:0 → progress_hours,满格后保持 100%。"""
+        pygame.draw.rect(screen, (28, 28, 34), rect, border_radius=8)
+        secs = float(progress_holder.get("seconds", 0.0))
+        count = int(progress_holder.get("count", 0))
+        ratio = max(0.0, min(1.0, secs / (progress_hours * 3600.0)))
+        label(rect, f"今日有效采集 {_fmt_hm(secs)}({count} 条)/ "
+                    f"{progress_hours:g} 小时")
+        pct = font_small.render(f"{ratio * 100:.0f}%", True, (150, 220, 170))
+        screen.blit(pct, pct.get_rect(topright=(rect.right - 12, rect.y + 8)))
+        pad = 18
+        track_h = max(12, min(26, rect.h // 3))
+        track = pygame.Rect(rect.x + pad, rect.bottom - pad - track_h,
+                            rect.w - pad * 2, track_h)
+        pygame.draw.rect(screen, (55, 55, 64), track,
+                         border_radius=track_h // 2)
+        fw = int(track.w * ratio)
+        if fw > 0:
+            fill = pygame.Rect(track.x, track.y, max(fw, track_h), track.h)
+            pygame.draw.rect(screen, (70, 200, 120), fill,
+                             border_radius=track_h // 2)
 
     running = True
     while running:
@@ -279,18 +392,27 @@ def main(argv: list[str] | None = None) -> int:
             screen.blit(txt, txt.get_rect(center=left.center))
         label(left, f"stim(刺激屏 {stim_display})")
 
+        cam_area = right
+        bar_rect = None
+        if show_progress:
+            bar_h = max(64, min(120, int(right.h * 0.18)))
+            bar_rect = pygame.Rect(right.x, right.y + right.h - bar_h,
+                                   right.w, bar_h)
+            cam_area = pygame.Rect(right.x, right.y, right.w,
+                                   right.h - bar_h - gap)
+
         if not cameras:
-            pygame.draw.rect(screen, (28, 28, 34), right)
+            pygame.draw.rect(screen, (28, 28, 34), cam_area)
             txt = font_mid.render("相机预览关闭", True, (200, 200, 200))
-            screen.blit(txt, txt.get_rect(center=right.center))
+            screen.blit(txt, txt.get_rect(center=cam_area.center))
         else:
-            cols, rows = grid_shape(len(cameras), right.w, right.h)
-            cell_w = (right.w - gap * (cols - 1)) // cols
-            cell_h = (right.h - gap * (rows - 1)) // rows
+            cols, rows = grid_shape(len(cameras), cam_area.w, cam_area.h)
+            cell_w = (cam_area.w - gap * (cols - 1)) // cols
+            cell_h = (cam_area.h - gap * (rows - 1)) // rows
             for i, cam in enumerate(cameras):
                 r, c = divmod(i, cols)
-                cell = pygame.Rect(right.x + c * (cell_w + gap),
-                                   right.y + r * (cell_h + gap),
+                cell = pygame.Rect(cam_area.x + c * (cell_w + gap),
+                                   cam_area.y + r * (cell_h + gap),
                                    cell_w, cell_h)
                 pygame.draw.rect(screen, (28, 28, 34), cell)
                 frame = frames.get(i)
@@ -302,6 +424,9 @@ def main(argv: list[str] | None = None) -> int:
                     txt = font_small.render(msg, True, (200, 200, 200))
                     screen.blit(txt, txt.get_rect(center=cell.center))
                 label(cell, f"{cam['title']}")
+
+        if bar_rect is not None:
+            draw_progress(bar_rect)
 
         bar = pygame.Rect(0, sh - int(sh * 0.07), sw, int(sh * 0.07))
         pygame.draw.rect(screen, (30, 30, 36), bar)

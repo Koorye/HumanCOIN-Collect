@@ -10,6 +10,11 @@ mirror: true        # 是否显示刺激屏截屏镜像
 camera: true        # 是否显示相机预览(false = 整个相机区关闭)
 fps: 30             # 控制台刷新率
 
+# 相机区底部:今日有效采集进度条(meta.status=success 的会话运行窗口之和)
+progress: true       # false = 不显示进度条
+progress_hours: 2.0  # 进度条满格对应的有效时长(小时),超出保持 100%
+progress_root: data  # 统计根目录(相对仓库根);扫描其下当天 yyyy-MM-dd-* 目录
+
 # 面板排布:vertical = 上下(stim 上 / 相机下,竖屏用这个)
 #          horizontal = 左右(stim 左 / 相机右)
 #          auto = 按屏幕宽高比自动选(高>宽 → 上下)
